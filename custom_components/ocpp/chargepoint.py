@@ -52,6 +52,7 @@ from .const import (
     CONF_DEFAULT_AUTH_STATUS,
     CONF_ID_TAG,
     CONF_MONITORED_VARIABLES,
+    CONF_MONITORED_VARIABLES_AUTOCONFIG,
     CONF_CPIDS,
     CONFIG,
     DEFAULT_ENERGY_UNIT,
@@ -182,6 +183,8 @@ class ChargePoint(cp):
         self.triggered_boot_notification = False
         self.received_boot_notification = False
         self.post_connect_success = False
+        self._post_connect_lock = asyncio.Lock()
+        self._post_connect_task = None
         self.tasks = None
         self._charger_reports_session_energy = False
         self._metrics = defaultdict(lambda: Metric(None, None))
@@ -220,41 +223,97 @@ class ChargePoint(cp):
         self._metrics[cdet.features.value].value = self._attr_supported_features
         _LOGGER.debug("Feature profiles returned: %s", self._attr_supported_features)
 
-    async def post_connect(self):
+    def schedule_post_connect(self, reason: str):
+        """Schedule post-connect once per active connection."""
+        if self.post_connect_success:
+            _LOGGER.debug(
+                "%s: skipping post_connect from %s because setup already completed",
+                self.id,
+                reason,
+            )
+            return
+        if self._post_connect_task and not self._post_connect_task.done():
+            _LOGGER.debug(
+                "%s: post_connect already running; ignoring duplicate trigger from %s",
+                self.id,
+                reason,
+            )
+            return
+        _LOGGER.debug("%s: scheduling post_connect from %s", self.id, reason)
+        self._post_connect_task = self.hass.async_create_task(self.post_connect(reason))
+
+    async def post_connect(self, reason: str = "unknown"):
         """Logic to be executed right after a charger connects."""
+        async with self._post_connect_lock:
+            if self.post_connect_success:
+                _LOGGER.debug(
+                    "%s: skipping post_connect from %s because setup already completed",
+                    self.id,
+                    reason,
+                )
+                return
 
-        try:
-            self.status = STATE_OK
-            await self.fetch_supported_features()
-            num_connectors: int = await self.get_number_of_connectors()
-            self._metrics[cdet.connectors.value].value = num_connectors
-            await self.get_heartbeat_interval()
+            try:
+                self.status = STATE_OK
+                _LOGGER.debug(
+                    "%s: post_connect starting from %s (autoconfig=%s, skip_schema_validation=%s)",
+                    self.id,
+                    reason,
+                    self.settings.monitored_variables_autoconfig,
+                    self.settings.skip_schema_validation,
+                )
 
-            accepted_measurands: str = await self.get_supported_measurands()
-            updated_entry = {**self.entry.data}
-            for i in range(len(updated_entry[CONF_CPIDS])):
-                if self.id in updated_entry[CONF_CPIDS][i]:
-                    updated_entry[CONF_CPIDS][i][self.id][CONF_MONITORED_VARIABLES] = (
-                        accepted_measurands
+                await self.fetch_supported_features()
+                num_connectors: int = await self.get_number_of_connectors()
+                self._metrics[cdet.connectors.value].value = num_connectors
+                await self.get_heartbeat_interval()
+
+                accepted_measurands: str = await self.get_supported_measurands()
+                updated_entry = {**self.entry.data}
+                should_update_entry = False
+                for i in range(len(updated_entry[CONF_CPIDS])):
+                    if self.id in updated_entry[CONF_CPIDS][i]:
+                        charger_entry = updated_entry[CONF_CPIDS][i][self.id]
+                        if (
+                            accepted_measurands
+                            and charger_entry[CONF_MONITORED_VARIABLES]
+                            != accepted_measurands
+                        ):
+                            charger_entry[CONF_MONITORED_VARIABLES] = (
+                                accepted_measurands
+                            )
+                            should_update_entry = True
+                        if accepted_measurands and charger_entry.get(
+                            CONF_MONITORED_VARIABLES_AUTOCONFIG, False
+                        ):
+                            charger_entry[CONF_MONITORED_VARIABLES_AUTOCONFIG] = False
+                            should_update_entry = True
+                        break
+                if should_update_entry:
+                    # if an entry differs this will unload/reload and stop/restart
+                    # the central system/websocket
+                    self.hass.config_entries.async_update_entry(
+                        self.entry, data=updated_entry
                     )
-                    break
-            # if an entry differs this will unload/reload and stop/restart the central system/websocket
-            self.hass.config_entries.async_update_entry(self.entry, data=updated_entry)
 
-            await self.set_standard_configuration()
+                await self.set_standard_configuration()
 
-            self.post_connect_success = True
-            _LOGGER.debug(f"'{self.id}' post connection setup completed successfully")
+                self.post_connect_success = True
+                _LOGGER.debug(f"'{self.id}' post connection setup completed successfully")
 
-            # nice to have, but not needed for integration to function
-            # and can cause issues with some chargers
-            await self.set_availability()
-            if prof.REM in self._attr_supported_features:
-                if self.received_boot_notification is False:
-                    await self.trigger_boot_notification()
-                await self.trigger_status_notification()
-        except NotImplementedError as e:
-            _LOGGER.error("Configuration of the charger failed: %s", e)
+                # nice to have, but not needed for integration to function
+                # and can cause issues with some chargers
+                await self.set_availability()
+                if prof.REM in self._attr_supported_features:
+                    if self.received_boot_notification is False:
+                        await self.trigger_boot_notification()
+                    await self.trigger_status_notification()
+            except NotImplementedError as e:
+                _LOGGER.error("Configuration of the charger failed: %s", e)
+            finally:
+                current_task = asyncio.current_task()
+                if self._post_connect_task is current_task:
+                    self._post_connect_task = None
 
     async def trigger_boot_notification(self):
         """Trigger a boot notification."""
@@ -361,7 +420,7 @@ class ChargePoint(cp):
         # after 10s to allow for when a boot notification has not been received
         await asyncio.sleep(10)
         if not self.post_connect_success:
-            self.hass.async_create_task(self.post_connect())
+            self.schedule_post_connect("monitor backstop")
         while connection.state is State.OPEN:
             try:
                 await asyncio.sleep(self.cs_settings.websocket_ping_interval)
@@ -451,6 +510,9 @@ class ChargePoint(cp):
     async def stop(self):
         """Close connection and cancel ongoing tasks."""
         self.status = STATE_UNAVAILABLE
+        if self._post_connect_task and not self._post_connect_task.done():
+            self._post_connect_task.cancel()
+        self._post_connect_task = None
         if self._connection.state is State.OPEN:
             _LOGGER.debug(f"Closing websocket to '{self.id}'")
             await self._connection.close()
@@ -493,7 +555,7 @@ class ChargePoint(cp):
         if self.triggered_boot_notification is False:
             self.hass.async_create_task(self.notify_ha(f"Charger {self.id} rebooted"))
             if not self.post_connect_success:
-                self.hass.async_create_task(self.post_connect())
+                self.schedule_post_connect("boot notification")
 
     async def update(self, cpid: str):
         """Update sensors values in HA."""

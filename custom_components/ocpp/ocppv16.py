@@ -2,7 +2,6 @@
 
 from datetime import datetime, timedelta, UTC
 import logging
-import asyncio
 
 import time
 
@@ -93,7 +92,44 @@ class ChargePoint(cp):
 
     async def get_heartbeat_interval(self):
         """Retrieve heartbeat interval from the charger and store it."""
-        await self.get_configuration(ckey.heartbeat_interval.value)
+        try:
+            await self.get_configuration(ckey.heartbeat_interval.value)
+        except TimeoutError:
+            _LOGGER.warning(
+                "%s: timed out waiting for GetConfiguration(%s); continuing without the charger-reported heartbeat interval",
+                self.id,
+                ckey.heartbeat_interval.value,
+            )
+
+    async def _apply_measurands_configuration(
+        self, key: str, measurands: str, source: str
+    ) -> str:
+        """Apply the negotiated measurands without querying them again first."""
+        req = call.ChangeConfiguration(key=key, value=measurands)
+        resp = await self.call(req)
+        _LOGGER.debug(
+            "%s: ChangeConfiguration(%s) from %s returned %s",
+            self.id,
+            key,
+            source,
+            resp.status,
+        )
+        if resp.status == ConfigurationStatus.reboot_required:
+            self._requires_reboot = True
+            await self.notify_ha(
+                f"A reboot is required to apply negotiated measurands from {source}"
+            )
+        elif resp.status not in [
+            ConfigurationStatus.accepted,
+            ConfigurationStatus.reboot_required,
+        ]:
+            _LOGGER.warning(
+                "%s: failed to apply negotiated measurands from %s with status %s",
+                self.id,
+                source,
+                resp.status,
+            )
+        return measurands
 
     async def get_supported_measurands(self) -> str:
         """Get comma-separated list of measurands supported by the charger."""
@@ -111,17 +147,22 @@ class ChargePoint(cp):
 
             for measurand in all_measurands.split(","):
                 _LOGGER.debug(f"'{self.id}' trying measurand: '{measurand}'")
-                try:
-                    req = call.ChangeConfiguration(key=key, value=measurand)
-                    resp = await self.call(req)
-                    if resp.status in cfg_ok:
-                        _LOGGER.debug(f"'{self.id}' adding measurand: '{measurand}'")
-                        accepted_measurands.append(measurand)
-                except asyncio.TimeoutError:
-                    _LOGGER.warning(f"Timeout while configuring measurand {measurand} for {self.id}")
-                    continue
+                req = call.ChangeConfiguration(key=key, value=measurand)
+                resp = await self.call(req)
+                if resp.status in cfg_ok:
+                    _LOGGER.debug(f"'{self.id}' adding measurand: '{measurand}'")
+                    accepted_measurands.append(measurand)
 
             accepted_measurands = ",".join(accepted_measurands)
+            if len(accepted_measurands) > 0:
+                _LOGGER.debug(
+                    "%s: autodetected measurands=%s",
+                    self.id,
+                    accepted_measurands,
+                )
+                return await self._apply_measurands_configuration(
+                    key, accepted_measurands, "autodetect"
+                )
         else:
             accepted_measurands = all_measurands
 
@@ -132,32 +173,17 @@ class ChargePoint(cp):
             # as done when calling self.configure, the server avoids charger reboot.
             # Corresponding issue: https://github.com/lbbrhzn/ocpp/issues/1275
             if len(accepted_measurands) > 0:
-                try:
-                    req = call.ChangeConfiguration(key=key, value=accepted_measurands)
-                    resp = await self.call(req)
-                    _LOGGER.debug(
-                        f"'{self.id}' measurands set manually to {accepted_measurands}"
-                    )
-                except asyncio.TimeoutError:
-                    _LOGGER.warning(f"Timeout while setting measurands for {self.id}")
+                _LOGGER.debug(
+                    f"'{self.id}' measurands set manually to {accepted_measurands}"
+                )
+                return await self._apply_measurands_configuration(
+                    key, accepted_measurands, "manual configuration"
+                )
 
-        try:
-            chgr_measurands = await self.get_configuration(key)
-        except asyncio.TimeoutError:
-            _LOGGER.warning(f"Timeout while getting configuration for {self.id}")
-            chgr_measurands = ""
-
-        if len(accepted_measurands) > 0:
-            _LOGGER.debug(f"'{self.id}' allowed measurands: '{accepted_measurands}'")
-            try:
-                await self.configure(key, accepted_measurands)
-            except asyncio.TimeoutError:
-                _LOGGER.warning(f"Timeout while configuring measurands for {self.id}")
-        else:
-            _LOGGER.debug(f"'{self.id}' measurands not configurable by integration")
-            _LOGGER.debug(f"'{self.id}' allowed measurands: '{chgr_measurands}'")
-
-        return accepted_measurands
+        chgr_measurands = await self.get_configuration(key)
+        _LOGGER.debug(f"'{self.id}' measurands not configurable by integration")
+        _LOGGER.debug(f"'{self.id}' allowed measurands: '{chgr_measurands}'")
+        return chgr_measurands or ""
 
     async def set_standard_configuration(self):
         """Send configuration values to the charger."""
